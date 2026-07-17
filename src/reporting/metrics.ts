@@ -1,0 +1,13 @@
+import type { RequestMetric, RunState } from '../state.ts';
+type Row = { requests: number; inputTokens: number; outputTokens: number; cacheRead: number; cacheWrite: number; cost: number; maxContextPercent: number; compactions: number; retries: number };
+function empty(): Row { return { requests: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 0, maxContextPercent: 0, compactions: 0, retries: 0 }; }
+function add(row: Row, m: RequestMetric) { row.requests++; row.inputTokens += m.inputTokens; row.outputTokens += m.outputTokens; row.cacheRead += m.cacheRead; row.cacheWrite += m.cacheWrite; row.cost += m.cost; row.maxContextPercent = Math.max(row.maxContextPercent, m.contextPercent ?? 0); row.compactions = Math.max(row.compactions, m.compactionCount); row.retries += m.retryCount ?? 0; }
+function grouped(metrics: RequestMetric[], key: (m: RequestMetric) => string | undefined) { const out: Record<string, Row & { cacheHitRatio?: number }> = {}; for (const m of metrics) { const k=key(m); if (k === undefined) continue; add(out[k] ??= empty(),m); } for (const row of Object.values(out)) row.cacheHitRatio = row.cacheRead / Math.max(1,row.inputTokens+row.cacheRead+row.cacheWrite); return out; }
+export function metricReport(metrics: RequestMetric[]) {
+  const totals=empty(); for(const m of metrics)add(totals,m);
+  return { totals: { ...totals, cacheHitRatio: totals.cacheRead / Math.max(1,totals.inputTokens+totals.cacheRead+totals.cacheWrite) },
+    byPurpose: grouped(metrics,m=>m.purpose), byRoom: grouped(metrics,m=>m.topicId === undefined ? undefined : `topic-${m.topicId}:iteration-${m.iteration}`),
+    byCharacter: grouped(metrics,m=>m.characterId?.toString()), byModel: grouped(metrics,m=>m.provider && m.model ? `${m.provider}/${m.model}` : undefined) };
+}
+export function participationReport(state: RunState) { const counts: Record<number, number> = {}; for (const c of state.convos.flatMap(x => x.contributions ?? [])) counts[c.speakerId] = (counts[c.speakerId] ?? 0) + 1; return counts; }
+export function qualityTelemetry(state: RunState) { const summaryTokens=state.convos.map(c=>Math.ceil((c.summary?.length??0)/4)); return { conversations:state.convos.length, requestsPerConversation:state.requestMetrics.length/Math.max(1,state.convos.length), costPerConversation:state.requestMetrics.reduce((n,m)=>n+m.cost,0)/Math.max(1,state.convos.length), summaryTokens:{min:summaryTokens.length?Math.min(...summaryTokens):0,max:summaryTokens.length?Math.max(...summaryTokens):0,average:summaryTokens.reduce((a,b)=>a+b,0)/Math.max(1,summaryTokens.length)}, participation:participationReport(state), malformedOutputs:state.counters.malformedOutputs,retries:state.counters.retries,rollovers:state.counters.rollovers }; }

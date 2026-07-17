@@ -1,0 +1,19 @@
+{
+  "iterations": 3,
+  "jostleTurns": 60,
+  "segment1Turns": 25,
+  "critiqueTurns": 5,
+  "segment2Turns": 15,
+  "contextSoftLimitPercent": 50,
+  "contextRolloverPercent": 65,
+  "contextEmergencyPercent": 80,
+  "memoryTokenBudget": 2500,
+  "crossTopicMemoryBudget": 250,
+  "schedulerMode": "balanced",
+  "checkpointEveryTurns": 1,
+  "concurrency": 1,
+  "optimizerIterations": 12000,
+  "optimizerRestarts": 4,
+  "cacheRetention": "short",
+  "seed": "syntegration"
+}

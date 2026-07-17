@@ -1,0 +1,21 @@
+{
+  "name": "pi-syn",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "dotenv node index.js",
+    "test": "node --test test/*.test.*",
+    "baseline": "node src/reporting/baseline.ts",
+    "quality": "node src/reporting/quality.ts"
+  },
+  "author": "",
+  "license": "AGPL-3.0-or-later",
+  "description": "AI Stafford Beer syntegration integrated with Pi",
+  "devDependencies": {
+    "dotenv-cli": "^8.0.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^0.79.7"
+  }
+}
