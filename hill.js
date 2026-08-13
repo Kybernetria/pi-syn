@@ -46,30 +46,90 @@ export function decodeOptimizer(rows) {
     topicParticipants[charSessions[i].critic2].critics.push(i);
   }
 
-  if (new Set(schedule.flat()).size !== 12) throw new Error('geometry error: schedule must contain every topic exactly once');
+  validateScheduleAndAssignments(schedule, topicParticipants);
+  return {schedule, topicParticipants};
+}
+
+// This is the shared geometry boundary for both fresh optimizer output and
+// checkpoint data. Checkpoint data is untrusted and must satisfy the same
+// domain constraints before it can drive a conversation.
+export function validateScheduleAndAssignments(schedule, topicParticipants) {
+  if (!Array.isArray(schedule) || schedule.length !== 6) {
+    throw new Error('geometry error: schedule must contain exactly six sessions');
+  }
+  const topics = [];
+  for (let session = 0; session < schedule.length; session++) {
+    const row = schedule[session];
+    if (!Array.isArray(row) || row.length !== 2) {
+      throw new Error(`geometry error: schedule session ${session + 1} must contain exactly two topics`);
+    }
+    for (const topic of row) {
+      if (!Number.isInteger(topic) || topic < 0 || topic >= 12) {
+        throw new Error(`geometry error: schedule topic ${String(topic)} is out of range`);
+      }
+      topics.push(topic);
+    }
+  }
+  if (new Set(topics).size !== 12) {
+    throw new Error('geometry error: schedule must contain every topic exactly once');
+  }
+
+  if (!Array.isArray(topicParticipants) || topicParticipants.length !== 12) {
+    throw new Error('geometry error: participant assignments must contain exactly twelve topics');
+  }
+  const participantTopicCounts = Array(30).fill(0);
+  const criticTopicCounts = Array(30).fill(0);
   for (let topic = 0; topic < topicParticipants.length; topic++) {
     const assignment = topicParticipants[topic];
-    if (assignment.participants.length !== 5 || assignment.critics.length !== 5 || haveCommonElement(assignment.participants, assignment.critics)) {
-      throw new Error(`geometry error: topic ${topic + 1} must have five distinct participants and five distinct critics`);
+    if (!assignment || typeof assignment !== 'object' || Array.isArray(assignment) ||
+      !Array.isArray(assignment.participants) || !Array.isArray(assignment.critics)) {
+      throw new Error(`geometry error: topic ${topic + 1} has malformed participant assignments`);
+    }
+    if (assignment.participants.length !== 5 || assignment.critics.length !== 5) {
+      throw new Error(`geometry error: topic ${topic + 1} must have five participants and five critics`);
+    }
+    const participants = new Set(assignment.participants);
+    const critics = new Set(assignment.critics);
+    if (participants.size !== 5 || critics.size !== 5) {
+      throw new Error(`geometry error: topic ${topic + 1} contains duplicate participant or critic IDs`);
+    }
+    for (const [role, ids, counts] of [['participant', assignment.participants, participantTopicCounts], ['critic', assignment.critics, criticTopicCounts]]) {
+      for (const id of ids) {
+        if (!Number.isInteger(id) || id < 0 || id >= 30) {
+          throw new Error(`geometry error: topic ${topic + 1} has an out-of-range ${role} ID`);
+        }
+        counts[id]++;
+      }
+    }
+    if (haveCommonElement(assignment.participants, assignment.critics)) {
+      throw new Error(`geometry error: topic ${topic + 1} participant and critic IDs must be disjoint`);
+    }
+  }
+
+  for (let person = 0; person < 30; person++) {
+    if (participantTopicCounts[person] !== 2 || criticTopicCounts[person] !== 2) {
+      throw new Error(`geometry error: person ${person + 1} must have two participant and two critic topics`);
+    }
+    const participantTopics = [];
+    const criticTopics = [];
+    for (let topic = 0; topic < 12; topic++) {
+      const assignment = topicParticipants[topic];
+      if (assignment.participants.includes(person)) participantTopics.push(topic);
+      if (assignment.critics.includes(person)) criticTopics.push(topic);
+    }
+    if (new Set([...participantTopics, ...criticTopics]).size !== 4) {
+      throw new Error(`geometry error: person ${person + 1} must have four distinct roles`);
     }
   }
 
   // Opposite nodes run concurrently. No person's participant or critic roles
   // may put them in both rooms in the same session.
-  for(let sesh of schedule) {
-    const topic1 = [
-      ...topicParticipants[sesh[0]].participants,
-      ...topicParticipants[sesh[0]].critics,
-    ];
-    const topic2 = [
-      ...topicParticipants[sesh[1]].participants,
-      ...topicParticipants[sesh[1]].critics,
-    ];
-    if(haveCommonElement(topic1, topic2)) {
-      throw new Error('concurrency conflict!');
-    }
+  for (const [left, right] of schedule) {
+    const leftRoom = [...topicParticipants[left].participants, ...topicParticipants[left].critics];
+    const rightRoom = [...topicParticipants[right].participants, ...topicParticipants[right].critics];
+    if (haveCommonElement(leftRoom, rightRoom)) throw new Error('geometry error: concurrent topics share a participant or critic');
   }
-  return {schedule, topicParticipants};
+  return true;
 }
 
 function haveCommonElement(arr1, arr2) {

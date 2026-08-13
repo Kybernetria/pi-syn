@@ -33,7 +33,9 @@ export async function runConversation(sessionIndex: number, polarity: number, it
     const seen = new Set(active!.seenContributionIdsByCharacter[characterId] ?? []);
     const rolloverSummary = active!.rolloverSummaries?.[roleKey];
     const recovery = runtimeBootstrapped.has(roleKey) || rolloverSummary ? [] : active!.contributions;
-    const unseen = recovery.length ? [] : active!.contributions.filter(c => !seen.has(c.id));
+    // A speaker already knows its own prior contributions. Exclude them even when
+    // recovering an older checkpoint whose seen-set was written before its turn.
+    const unseen = recovery.length ? [] : active!.contributions.filter(c => c.speakerId !== characterId && !seen.has(c.id));
     const phaseObjective = active!.phase === 'segment1' ? 'Explore and develop distinct claims.' : active!.phase === 'critique' ? 'Challenge a distinct claim or failure mode.' : 'Respond to critiques, preserve unresolved disagreement, and synthesize near the end.';
     const prompt = `${runtimeBootstrapped.has(roleKey) ? '' : `${buildBootstrap(state, characterId, topicId, iteration, role, phaseObjective, recovery)}${rolloverSummary ? `\n\n# Domain-specific room rollover summary\n${rolloverSummary}` : ''}\n\n`}${deltaPrompt(unseen, conversationalFunction, respondsTo)}`;
     runtimeBootstrapped.add(roleKey);
@@ -63,6 +65,7 @@ export async function runConversation(sessionIndex: number, polarity: number, it
     const parsed = parseDesire(await ask(speaker, 'participant', fn));
     if (parsed.malformed) state.counters.malformedOutputs++;
     const contribution = addContribution(active, speaker, 'participant', parsed.text, parsed.desire, [], fn);
+    active.seenContributionIdsByCharacter[speaker] = active.contributions.map(c => c.id);
     recordSpeaker(active.speakerState, speaker, active.nextTurn - 1, parsed.desire);
     await emit('message', `[${contribution.id}] #${speaker}: ${contribution.text}`);
     await persistTurn(active, state, rng, save);
@@ -76,6 +79,7 @@ export async function runConversation(sessionIndex: number, polarity: number, it
     const failure = ['test hidden assumptions', 'test feasibility', 'identify bias or missing stakeholder', 'find a counterexample', 'test unintended consequences'][active.nextTurn % 5];
     const response = (await ask(speaker, 'critic', failure, target ? [target] : [])).trim();
     const contribution = addContribution(active, speaker, 'critic', response, undefined, target ? [target] : [], failure);
+    active.seenContributionIdsByCharacter[speaker] = active.contributions.map(c => c.id);
     await emit('message', `[${contribution.id}] Critic #${speaker}: ${contribution.text}`);
     await persistTurn(active, state, rng, save);
   }
@@ -90,13 +94,14 @@ export async function runConversation(sessionIndex: number, polarity: number, it
     const parsed = parseDesire(await ask(speaker, 'participant', fn, target ? [target] : []));
     if (parsed.malformed) state.counters.malformedOutputs++;
     const contribution = addContribution(active, speaker, 'participant', parsed.text, parsed.desire, target ? [target] : [], fn);
+    active.seenContributionIdsByCharacter[speaker] = active.contributions.map(c => c.id);
     recordSpeaker(active.speakerState, speaker, active.nextTurn - 1, parsed.desire);
     await emit('message', `[${contribution.id}] #${speaker}: ${contribution.text}`);
     await persistTurn(active, state, rng, save);
   }
   if (active.phase === 'segment2') { active.phase = 'summarizing'; active.nextTurn = 0; await save('summarizing'); }
 
-  const extraction = await extractMemory(si, active, requester, state);
+  const extraction = await extractMemory(si, active, requester, state, [...new Set([...room.participants, ...room.critics])]);
   const topic = state.topicMemories[topicId] ?? emptyTopicMemory(topicId, si);
   extraction.publicSummary = truncateTokens(extraction.publicSummary, 700);
   topic.summary = extraction.publicSummary; topic.throughIteration = iteration;
@@ -132,11 +137,12 @@ async function persistTurn(active: ActiveConversationState, state: RunState, rng
   active.rngState = state.rngState = rng.state();
   if (active.nextTurn % state.configuration.checkpointEveryTurns === 0) await save(`${active.phase}-turn-${active.nextTurn}`);
 }
-async function extractMemory(si: string, active: ActiveConversationState, requester: ConversationRequester, state: RunState) {
+async function extractMemory(si: string, active: ActiveConversationState, requester: ConversationRequester, state: RunState, participantIds: number[]) {
+  const context = { topicId: active.topicId, iteration: active.iteration, participantIds, contributions: active.contributions };
   let raw = await requester.request(summarizationPrompt(si, active.topicId, active.iteration, active.contributions), { purpose: 'memory-update', sessionKey: `memory:${state.runId}:${active.topicId}:${active.iteration}`, maxOutputTokens: 1500, topicId: active.topicId, iteration: active.iteration, oneShot: true });
-  try { return parseExtraction(raw); } catch (error) {
+  try { return parseExtraction(raw, context); } catch (error) {
     state.counters.malformedOutputs++;
     raw = await requester.request(repairPrompt(raw, error), { purpose: 'validation-repair', sessionKey: `repair:${state.runId}:${active.topicId}:${active.iteration}`, maxOutputTokens: 1500, topicId: active.topicId, iteration: active.iteration, oneShot: true });
-    return parseExtraction(raw);
+    return parseExtraction(raw, context);
   }
 }

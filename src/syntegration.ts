@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { decodeOptimizer } from '../hill.js';
 import { optimizer } from '../optimizer.js';
 import { PiRequester } from './ai/requester.ts';
-import { atomicWrite, loadCheckpoint, migrateCheckpoint, modelIdentity, stableHash, validateResume } from './checkpoint.ts';
+import { atomicWrite, loadCheckpoint, migrateCheckpoint, migratedCheckpointPath, modelIdentity, resolveConfiguration, stableHash, validateCheckpointGeometry, validateResume } from './checkpoint.ts';
 import { runConversation } from './conversation/runner.ts';
 import { SeededRng } from './conversation/scheduler.ts';
 import { combinePrompt, dedupePrompt, generateSiPrompt, jostleBootstrapPrompt, jostleDeltaPrompt, replenishPrompt, scoreSiPrompt, signSiPrompt } from './prompts/preparation.ts';
@@ -13,7 +13,7 @@ import { CHECKPOINT_SCHEMA_VERSION, DEFAULT_CONFIG, type RequestPurpose, type Ru
 
 export type ProgressEvent = { type: 'status' | 'message' | 'artifact'; text: string };
 export type SyntegrationOptions = {
-  triggerQuestion: string; bios: string[]; outputDir?: string; model?: any; thinkingLevel?: any; resumePath?: string;
+  triggerQuestion: string; bios: string[]; outputDir?: string; model?: any; thinkingLevel?: any; resumePath?: string; signal?: AbortSignal;
   config?: Partial<SyntegrationConfig>; allowChangedInputs?: boolean; onProgress?: (event: ProgressEvent) => void | Promise<void>;
 };
 
@@ -22,7 +22,7 @@ export async function runSyntegration(options: SyntegrationOptions) {
   const outputDir = options.outputDir ?? join(process.cwd(), 'out'); mkdirSync(outputDir, { recursive: true });
   const emit = async (type: ProgressEvent['type'], text: string) => { await options.onProgress?.({ type, text }); };
   const raw = options.resumePath ? loadCheckpoint(options.resumePath) : undefined;
-  const config = { ...DEFAULT_CONFIG, ...(raw?.configuration ?? {}), ...(options.config ?? {}) };
+  const config = resolveConfiguration(raw?.configuration, options.config);
   const seedState = new SeededRng(config.seed).state();
   const runId = raw?.runId ?? new Date().toISOString().replace(/[:.]/g, '-');
   let state: RunState = raw ? migrateCheckpoint(raw, options.resumePath) : {
@@ -30,12 +30,10 @@ export async function runSyntegration(options: SyntegrationOptions) {
     modelIdentity: modelIdentity(options.model), configuration: config, configurationHash: stableHash(config), rngState: seedState, convos: [], topicMemories: {}, participantTopicMemories: {}, requestMetrics: [], counters: { retries: 0, malformedOutputs: 0, rollovers: 0 },
   };
   state.configuration = config;
-  if (raw) validateResume(state, { bios: options.bios, triggerQuestion: options.triggerQuestion || undefined, model: options.model, configuration: config, allowChangedInputs: options.allowChangedInputs });
-  state.biosHash ||= stableHash(options.bios); state.modelIdentity = state.modelIdentity === 'unknown' ? modelIdentity(options.model) : state.modelIdentity;
   state.configurationHash ??= stableHash(config);
   if (config.cacheRetention) process.env.PI_CACHE_RETENTION = config.cacheRetention;
-  const migratedSuffix = raw && raw.schemaVersion !== CHECKPOINT_SCHEMA_VERSION ? '.v2' : '';
-  const baseResume = options.resumePath?.replace(/\.partial\.json$/, `${migratedSuffix}.partial.json`);
+  const migrated = Boolean(raw && raw.schemaVersion !== CHECKPOINT_SCHEMA_VERSION);
+  const baseResume = options.resumePath ? (migrated ? migratedCheckpointPath(options.resumePath) : options.resumePath) : undefined;
   const checkpointPath = baseResume ?? join(outputDir, `syntegration-${runId}.partial.json`);
   const checkpointMdPath = checkpointPath.replace(/\.partial\.json$/, '.partial.md');
   const finalJsonPath = checkpointPath.replace(/\.partial\.json$/, '.json');
@@ -48,13 +46,34 @@ export async function runSyntegration(options: SyntegrationOptions) {
     await emit('status', `${phase} | requests ${totals.requests} | cost $${totals.cost.toFixed(4)} | context max ${maxContext.toFixed(1)}% | cache hit ${(totals.cacheHitRatio * 100).toFixed(1)}% | checkpoint ${state.updatedAt}`);
     await emit('artifact', `Checkpoint: ${checkpointPath}`);
   };
-  const requester = new PiRequester({ model: options.model, thinkingLevel: options.thinkingLevel, onMetric: metric => { state.requestMetrics.push(metric); state.counters.retries += metric.retryCount ?? 0; } });
+  const requester = new PiRequester({ model: options.model, thinkingLevel: options.thinkingLevel, signal: options.signal, onMetric: metric => { state.requestMetrics.push(metric); state.counters.retries += metric.retryCount ?? 0; } });
+  try {
+    // The identity is read from a created session, not from the requested model
+    // descriptor. This also establishes the provenance used for resume checks.
+    const actualModelIdentity = await requester.resolveModelIdentity(options.bios[0]);
+    if (raw) {
+      validateResume(state, { bios: options.bios, triggerQuestion: options.triggerQuestion || undefined, model: options.model, effectiveModelIdentity: actualModelIdentity, configuration: config, allowChangedInputs: options.allowChangedInputs });
+    } else {
+      state.modelIdentity = actualModelIdentity;
+    }
+  } catch (error) {
+    await requester.dispose();
+    throw error;
+  }
+  await requester.disposePrefix('__syntegration:model-identity');
+  if (!raw || options.allowChangedInputs || !state.biosHash) state.biosHash = stableHash(options.bios);
+  if (!raw || options.allowChangedInputs || !state.configurationHash) state.configurationHash = stableHash(config);
   const ask: Ask = async (prompt, purpose, cap, extra = {}) => {
     await emit('status', `AI request: ${purpose}`);
-    return requester.request(prompt, { purpose, sessionKey: extra.sessionKey ?? `${purpose}:${state.runId}`, maxOutputTokens: cap, oneShot: extra.oneShot ?? true, ...extra });
+    const characterId = extra.characterId;
+    return requester.request(prompt, { purpose, sessionKey: extra.sessionKey ?? `${purpose}:${state.runId}`, maxOutputTokens: cap, oneShot: extra.oneShot ?? true, ...extra,
+      characterBio: extra.characterBio ?? (typeof characterId === 'number' ? options.bios[characterId] : undefined) });
   };
   try {
     await prepare(state, options.bios, ask, requester, emit, save);
+    // Validate both fresh optimizer output and resumed state immediately before
+    // geometry starts driving conversation execution.
+    validateCheckpointGeometry(state);
     await emit('status', `Schedule created. Running ${config.iterations * 12} bounded conversations...`);
     if (state.activeConversation) {
       const a = state.activeConversation;
@@ -93,7 +112,7 @@ async function prepare(state: RunState, bios: string[], ask: Ask, requester: PiR
     state.signsByCharacter = await mapLimit(bios, state.configuration.concurrency, async (bio, i) => {
       const key = `jostle:${state.runId}:character-${i}`;
       const seen = new Set(state.jostleSeenByCharacter?.[i] ?? []);
-      const unseen = state.jostleContributions!.filter(c => !seen.has(c.id));
+      const unseen = state.jostleContributions!.filter(c => c.speakerId !== i && !seen.has(c.id));
       const bootstrap = bootstrapped.has(i) ? '' : `${jostleBootstrapPrompt(bio, state.triggerQuestion, state.sisForSign!)}\n\nProblem-jostle transcript:\n${formatJostle(state.jostleContributions!)}\n\n`;
       const delta = bootstrapped.has(i) && unseen.length ? `${jostleDeltaPrompt(unseen)}\n\n` : '';
       const raw = await ask(`${bootstrap}${delta}${signSiPrompt('', state.triggerQuestion, state.sisForSign!)}`, 'sign-si', 500, { sessionKey: key, characterId: i, oneShot: false });
@@ -153,9 +172,10 @@ async function runProblemJostle(state: RunState, bios: string[], ask: Ask, save:
     let response = (await ask(prompt, 'jostle-turn', 500, { sessionKey: key, characterId: speakerId, phase: 'problem-jostle', turn, oneShot: false })).trim();
     if (!response) { state.counters.malformedOutputs++; response = (await ask('Your previous contribution was empty. Discuss why you would or would not sign specific SI numbers in at most 3 sentences.', 'jostle-turn', 500, { sessionKey: key, characterId: speakerId, phase: 'problem-jostle', turn, oneShot: false })).trim(); }
     if (!response) throw new Error(`Character #${speakerId} returned an empty problem-jostle contribution twice.`);
-    state.jostleSeenByCharacter[speakerId] = state.jostleContributions.map(c => c.id);
+    state.jostleSeenByCharacter[speakerId] = state.jostleContributions.filter(c => c.speakerId !== speakerId).map(c => c.id);
     const contribution = { id: `J-C${String(turn + 1).padStart(3, '0')}`, turn, speakerId, text: response };
-    state.jostleContributions.push(contribution); await emit('message', `[${contribution.id}] #${speakerId}: ${response}`); await save(`problem-jostle-turn-${turn + 1}`);
+    state.jostleContributions.push(contribution);
+    state.jostleSeenByCharacter[speakerId] = state.jostleContributions.map(c => c.id); await emit('message', `[${contribution.id}] #${speakerId}: ${response}`); await save(`problem-jostle-turn-${turn + 1}`);
   }
   await save('problem-jostle-complete'); return bootstrapped;
 }
