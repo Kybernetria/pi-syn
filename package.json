@@ -12,10 +12,8 @@
   "author": "",
   "license": "AGPL-3.0-or-later",
   "description": "AI Stafford Beer syntegration integrated with Pi",
-  "devDependencies": {
-    "dotenv-cli": "^8.0.0"
-  },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^0.79.7"
+    "@earendil-works/pi-coding-agent": "^0.79.7",
+    "dotenv-cli": "^8.0.0"
   }
 }
