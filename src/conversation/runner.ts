@@ -35,7 +35,7 @@ export async function runConversation(sessionIndex: number, polarity: number, it
     const recovery = runtimeBootstrapped.has(roleKey) || rolloverSummary ? [] : active!.contributions;
     const unseen = recovery.length ? [] : active!.contributions.filter(c => !seen.has(c.id));
     const phaseObjective = active!.phase === 'segment1' ? 'Explore and develop distinct claims.' : active!.phase === 'critique' ? 'Challenge a distinct claim or failure mode.' : 'Respond to critiques, preserve unresolved disagreement, and synthesize near the end.';
-    const prompt = `${runtimeBootstrapped.has(roleKey) ? '' : `${buildBootstrap(state, characterId, topicId, iteration, role, phaseObjective, recovery)}${rolloverSummary ? `\n\n# Domain-specific room rollover summary\n${rolloverSummary}` : ''}\n\n`}${deltaPrompt(unseen, conversationalFunction, respondsTo)}`;
+    const prompt = `${runtimeBootstrapped.has(roleKey) ? '' : `${buildBootstrap(state, characterId, topicId, iteration, role, phaseObjective, si, recovery)}${rolloverSummary ? `\n\n# Domain-specific room rollover summary\n${rolloverSummary}` : ''}\n\n`}${deltaPrompt(unseen, conversationalFunction, respondsTo)}`;
     runtimeBootstrapped.add(roleKey);
     const raw = await requester.request(prompt, { purpose: role === 'critic' ? 'critic-turn' : 'participant-turn', sessionKey: key, maxOutputTokens: 250,
       characterBio: bios[characterId], characterId, topicId, iteration, phase: active!.phase, turn: active!.nextTurn });
